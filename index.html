@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1d0f26">
+<title>AirStrings</title>
+<meta name="description" content="Play glowing strings in mid-air with your hands and a camera.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%231d0f26'/><path d='M5 21 27 11' stroke='%23f3dcff' stroke-width='3' stroke-linecap='round'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@500;700&display=swap">
+<style>
+:root{--bg:#1d0f26;--ink:#f7ecff;--soft:#c9b3d6;--red:#ff4256;--green:#a8ff3e}
+*{box-sizing:border-box;margin:0}
+[hidden]{display:none!important}
+html,body{height:100%;background:var(--bg);color:var(--ink);overflow:hidden;overscroll-behavior:none}
+body{font:500 16px/1.45 "Familjen Grotesk",system-ui,sans-serif;-webkit-user-select:none;user-select:none}
+button{font:inherit;color:inherit;border:0;cursor:pointer;min-height:44px}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+
+#intro{position:fixed;inset:0;overflow-y:auto;display:flex;align-items:flex-end}
+#demo{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+.copy{position:relative;width:100%;max-width:560px;pointer-events:none;
+  padding:24px max(24px,env(safe-area-inset-right)) max(28px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left))}
+h1{font-size:clamp(44px,12vw,76px);line-height:1;letter-spacing:-.03em;margin-bottom:12px}
+.copy p{max-width:34ch;font-size:17px}
+#start{pointer-events:auto;margin:20px 0 12px;padding:0 28px;min-height:54px;border-radius:27px;background:var(--red);color:#1d0508;font-weight:700;font-size:18px}
+#start:disabled{background:#53384f;color:var(--soft);cursor:default}
+#status{color:var(--soft);font-size:15px}
+#status.bad{color:#ffc2c8}
+
+#stage{position:fixed;inset:0;background:#000}
+#cam{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#overlay{position:absolute;inset:0;width:100%;height:100%}
+#panel{position:absolute;left:max(12px,env(safe-area-inset-left));top:max(12px,env(safe-area-inset-top));
+  width:196px;padding:8px 12px;border-radius:10px;background:rgb(18 8 25/.78);font:13px/1.4 ui-monospace,Menlo,Consolas,monospace;pointer-events:none}
+#stats{color:var(--green);white-space:pre}
+#log{list-style:none;padding:0;color:var(--soft)}
+#log li:last-child{color:var(--ink)}
+#panelBtn{position:absolute;right:max(12px,env(safe-area-inset-right));bottom:max(12px,env(safe-area-inset-bottom));
+  padding:0 16px;border-radius:22px;background:rgb(18 8 25/.78);font-size:15px}
+#hint{position:absolute;left:50%;top:max(16px,env(safe-area-inset-top));transform:translateX(-50%);width:max-content;max-width:calc(100% - 32px);
+  padding:10px 18px;border-radius:22px;background:rgb(18 8 25/.82);text-align:center}
+#hint:empty{display:none}
+@media(orientation:portrait){#hint{top:auto;bottom:max(72px,calc(env(safe-area-inset-bottom) + 64px))}}
+@media(max-height:430px) and (orientation:landscape){
+  .copy{padding-top:16px;padding-bottom:16px}
+  h1{font-size:46px;margin-bottom:6px}
+  #start{margin:12px 0 8px}
+}
+</style>
+</head>
+<body>
+<main id="stage" hidden>
+  <video id="cam" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <section id="panel" aria-label="Live tracking">
+    <p id="stats"></p>
+    <ol id="log"></ol>
+  </section>
+  <button id="panelBtn" type="button" aria-expanded="true" aria-controls="panel">Hide panel</button>
+  <p id="hint" role="status"></p>
+</main>
+
+<div id="intro">
+  <canvas id="demo" aria-hidden="true"></canvas>
+  <div class="copy">
+    <h1>AirStrings</h1>
+    <p>Prop your phone up sideways, step back until both hands fit, and hold them up.</p>
+    <button id="start" type="button">Start camera</button>
+    <p id="status" role="status">Your video stays on this phone.</p>
+  </div>
+</div>
+<script id="tracker" type="text/plain">
+// Web Worker: runs the hand model so the screen never freezes while it thinks.
+const VERSION = '1.5.0';
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+let landmarker;
+
+async function load() {
+  const { FilesetResolver, HandLandmarker } = await import(`${CDN}/vision_bundle.mjs`);
+  const files = await FilesetResolver.forVisionTasks(`${CDN}/wasm`, true); // true = module build, needed in module workers
+  const make = delegate => HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL, delegate },
+    runningMode: 'VIDEO',
+    numHands: 2,
+    minHandDetectionConfidence: 0.5,
+    minHandPresenceConfidence: 0.5,
+    minTrackingConfidence: 0.5,
+  });
+  let delegate = 'GPU';
+  try {
+    landmarker = await make('GPU');
+  } catch {
+    delegate = 'CPU'; // phones without a usable GPU path still work, just slower
+    landmarker = await make('CPU');
+  }
+  postMessage({ type: 'ready', delegate });
+}
+
+onmessage = ({ data }) => {
+  if (data.type === 'load') {
+    load().catch(e => postMessage({ type: 'failed', message: String(e?.message ?? e) }));
+    return;
+  }
+  const { bitmap, time } = data;
+  let hands = [];
+  try {
+    hands = landmarker.detectForVideo(bitmap, time).landmarks.map(h => h.map(p => ({ x: p.x, y: p.y })));
+  } catch (e) {
+    postMessage({ type: 'error', message: String(e?.message ?? e) });
+  }
+  bitmap.close();
+  postMessage({ type: 'hands', hands, time });
+};
+</script>
+<script type="module">
+// Turns raw detections into steady hands that keep the same id from frame to frame.
+// Points are in camera space: 0..1, not mirrored.
+const LOST_AFTER = 180;  // ms a hand may vanish before it is dropped
+const MIN_CUTOFF = 1.6;  // lower = steadier when still
+const BETA = 14;         // higher = less lag when moving fast
+
+const alpha = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+
+// One Euro filter: smooth when slow, quick when fast.
+class Filter {
+  constructor(v) { this.v = v; this.raw = v; this.speed = 0; }
+  next(raw, dt) {
+    this.speed += alpha(1.5, dt) * ((raw - this.raw) / dt - this.speed);
+    this.raw = raw;
+    this.v += alpha(MIN_CUTOFF + BETA * Math.abs(this.speed), dt) * (raw - this.v);
+    return this.v;
+  }
+}
+
+const centre = pts => {
+  const ids = [0, 5, 9, 17];
+  return { x: ids.reduce((s, i) => s + pts[i].x, 0) / 4, y: ids.reduce((s, i) => s + pts[i].y, 0) / 4 };
+};
+const gap = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+class HandTracker {
+  hands = [];
+  #nextId = 1;
+  #last = 0;
+  #interval = 33; // typical ms between results
+
+  /** @returns {{type:'new'|'lost', id:number}[]} what changed */
+  update(detections, time) {
+    const events = [];
+    if (this.#last) this.#interval += (Math.min(time - this.#last, 1000) - this.#interval) * 0.2;
+    this.#last = time;
+    const patience = Math.max(LOST_AFTER, this.#interval * 2.5); // slow phones get longer
+    const fresh = [];
+    for (const pts of detections) {
+      const c = centre(pts);
+      if (!fresh.some(f => gap(f.c, c) < 0.04)) fresh.push({ pts, c }); // same hand found twice
+    }
+
+    // Pair closest hands first, so crossing hands don't swap ids.
+    const pairs = [];
+    for (const hand of this.hands) for (const f of fresh) pairs.push({ hand, f, d: gap(hand.c, f.c) });
+    pairs.sort((a, b) => a.d - b.d);
+    const usedHands = new Set(), usedFresh = new Set();
+    for (const { hand, f, d } of pairs) {
+      if (d > 0.35 || usedHands.has(hand) || usedFresh.has(f)) continue;
+      usedHands.add(hand); usedFresh.add(f);
+      const dt = Math.max((time - hand.seen) / 1000, 0.001);
+      hand.points = f.pts.map((p, i) => ({ x: hand.fx[i].next(p.x, dt), y: hand.fy[i].next(p.y, dt) }));
+      hand.c = f.c;
+      hand.seen = time;
+    }
+
+    for (const f of fresh) {
+      if (usedFresh.has(f)) continue;
+      const hand = {
+        id: this.#nextId++, points: f.pts, c: f.c, seen: time,
+        fx: f.pts.map(p => new Filter(p.x)), fy: f.pts.map(p => new Filter(p.y)),
+      };
+      this.hands.push(hand);
+      events.push({ type: 'new', id: hand.id });
+    }
+
+    this.hands = this.hands.filter(h => {
+      if (time - h.seen <= patience) return true;
+      events.push({ type: 'lost', id: h.id });
+      return false;
+    });
+    return events;
+  }
+
+  clear() { this.hands = []; this.#last = 0; }
+}
+
+const BONES = [
+  [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+];
+
+function fitCanvas(canvas) {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const w = Math.round(canvas.clientWidth * dpr), h = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: canvas.clientWidth, h: canvas.clientHeight };
+}
+
+/** Maps camera points (0..1) onto the mirrored, cropped-to-fill video on screen. */
+function makeProjector(vw, vh, w, h) {
+  const s = Math.max(w / vw, h / vh);
+  const ox = (w - vw * s) / 2, oy = (h - vh * s) / 2;
+  return p => ({ x: w - (ox + p.x * vw * s), y: oy + p.y * vh * s });
+}
+
+function drawHand(ctx, points, project) {
+  const p = points.map(project);
+  const size = Math.hypot(p[0].x - p[9].x, p[0].y - p[9].y);
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#ff2438';
+  ctx.lineWidth = Math.min(Math.max(size * 0.025, 1.5), 4);
+  ctx.beginPath();
+  for (const [a, b] of BONES) { ctx.moveTo(p[a].x, p[a].y); ctx.lineTo(p[b].x, p[b].y); }
+  ctx.stroke();
+  const r = Math.min(Math.max(size * 0.035, 2.5), 6);
+  ctx.fillStyle = '#a8ff3e';
+  ctx.beginPath();
+  for (const q of p) { ctx.moveTo(q.x + r, q.y); ctx.arc(q.x, q.y, r, 0, Math.PI * 2); }
+  ctx.fill();
+}
+
+// The string on the start screen. Swipe across it and it wobbles.
+
+function runIntro(canvas) {
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let running = true, amp = still ? 0 : 1, hitAt = performance.now(), last = null;
+
+  const ends = (w, h) => w > h
+    ? [{ x: w * 0.5, y: h * 0.62 }, { x: w * 0.93, y: h * 0.26 }]
+    : [{ x: w * 0.1, y: h * 0.4 }, { x: w * 0.9, y: h * 0.2 }];
+  const side = (p, a, b) => Math.sign((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x));
+
+  canvas.addEventListener('pointermove', e => {
+    const p = { x: e.offsetX, y: e.offsetY };
+    const [a, b] = ends(canvas.clientWidth, canvas.clientHeight);
+    if (last && p.x > a.x && p.x < b.x && side(p, a, b) !== side(last, a, b)) { amp = still ? 0 : 1; hitAt = performance.now(); }
+    last = p;
+  });
+  canvas.addEventListener('pointerleave', () => { last = null; });
+
+  const frame = now => {
+    if (!running) return;
+    const { ctx, w, h } = fitCanvas(canvas);
+    const [a, b] = ends(w, h);
+    const t = (now - hitAt) / 1000;
+    const sway = amp * 20 * Math.exp(-t * 1.5) * Math.cos(t * 38);
+    const len = Math.hypot(b.x - a.x, b.y - a.y), nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
+    ctx.clearRect(0, 0, w, h);
+    ctx.beginPath();
+    for (let i = 0; i <= 40; i++) {
+      const k = i / 40, d = sway * Math.sin(Math.PI * k);
+      ctx.lineTo(a.x + (b.x - a.x) * k + nx * d, a.y + (b.y - a.y) * k + ny * d);
+    }
+    ctx.lineCap = 'round';
+    for (const [width, colour] of [[22, 'rgb(214 140 255/.10)'], [11, 'rgb(224 160 255/.22)'], [3.5, '#fff6ff']]) {
+      ctx.lineWidth = width; ctx.strokeStyle = colour; ctx.stroke();
+    }
+    ctx.fillStyle = '#a8ff3e';
+    for (const p of [a, b]) { ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, 7); ctx.fill(); }
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+  return () => { running = false; };
+}
+
+
+const $ = id => document.getElementById(id);
+const video = $('cam'), overlay = $('overlay'), startBtn = $('start'), status = $('status');
+const DETECT_WIDTH = 640; // frames are shrunk to this before tracking
+
+const tracker = new HandTracker();
+let worker, stream, busy = false, live = false, lastVideoTime = -1, lastSent = 0, wakeLock;
+let results = [], delay = 0; // for the FPS and ms numbers
+let stopIntro = runIntro($('demo'));
+
+function say(text, bad = false) { status.textContent = text; status.classList.toggle('bad', bad); }
+
+function log(text) {
+  const li = document.createElement('li');
+  li.textContent = text;
+  $('log').append(li);
+  while ($('log').children.length > 4) $('log').firstChild.remove();
+}
+
+// ---------- start-up ----------
+
+function loadTracker() {
+  return new Promise((resolve, reject) => {
+    worker = new Worker(URL.createObjectURL(new Blob([document.getElementById('tracker').textContent], { type: 'text/javascript' })), { type: 'module' });
+    worker.onerror = e => reject(new Error(e.message || 'The tracker could not start'));
+    worker.onmessage = ({ data }) => {
+      if (data.type === 'ready') resolve(data.delegate);
+      else if (data.type === 'failed') reject(new Error(data.message));
+      else if (data.type === 'error') log('tracking error');
+      else if (data.type === 'hands') onHands(data);
+    };
+    worker.postMessage({ type: 'load' });
+  });
+}
+
+async function openCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error(), { name: 'NoCameraApi' });
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: 'user', width: { ideal: 960 }, height: { ideal: 540 }, frameRate: { ideal: 60 } },
+  });
+  video.srcObject = stream;
+  stream.getVideoTracks()[0].addEventListener('ended', () => stop('The camera was turned off. Tap to start it again.'));
+  await video.play();
+}
+
+function explain(e) {
+  switch (e.name) {
+    case 'NotAllowedError': return 'Camera access is blocked. Allow it in your browser’s site settings, then try again.';
+    case 'NotFoundError': return 'No camera was found on this device.';
+    case 'OverconstrainedError': return 'This camera doesn’t support the video size the app needs.';
+    case 'NotReadableError': return 'Another app is using the camera. Close it, then try again.';
+    case 'NoCameraApi': return 'This browser can’t open the camera here. Open the https link in Chrome.';
+    default: return 'Hand tracking didn’t load. Check your connection, then try again.';
+  }
+}
+
+async function start() {
+  startBtn.disabled = true;
+  // Must be asked for during the tap. Both are optional.
+  document.documentElement.requestFullscreen?.()
+    .then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
+  try {
+    say('Waiting for the camera…');
+    await openCamera();
+    say('Loading hand tracking. The first time takes a while…');
+    const delegate = await loadTracker();
+    log(`tracker ready (${delegate})`);
+  } catch (e) {
+    console.error(e);
+    stop(explain(e), true);
+    return;
+  }
+  stopIntro();
+  $('intro').hidden = true;
+  $('stage').hidden = false;
+  live = true;
+  keepAwake();
+  requestAnimationFrame(frame);
+}
+
+function stop(message, bad) {
+  live = false;
+  busy = false;
+  worker?.terminate();
+  worker = null;
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  tracker.clear();
+  results = [];
+  wakeLock?.release().catch(() => {});
+  $('stage').hidden = true;
+  $('intro').hidden = false;
+  stopIntro();
+  stopIntro = runIntro($('demo'));
+  startBtn.disabled = false;
+  say(message, bad);
+}
+
+async function keepAwake() {
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { /* optional */ }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !live) return;
+  keepAwake();
+  video.play().catch(() => {});
+});
+
+// ---------- every frame ----------
+
+async function sendFrame() {
+  if (busy || !worker || document.hidden || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  busy = true;
+  lastVideoTime = video.currentTime;
+  const time = lastSent = Math.max(performance.now(), lastSent + 1); // the model needs rising timestamps
+  try {
+    const scale = Math.min(1, DETECT_WIDTH / Math.max(video.videoWidth, video.videoHeight));
+    const bitmap = await createImageBitmap(video, {
+      resizeWidth: Math.round(video.videoWidth * scale),
+      resizeHeight: Math.round(video.videoHeight * scale),
+    });
+    if (worker) worker.postMessage({ bitmap, time }, [bitmap]);
+    else bitmap.close();
+  } catch {
+    busy = false; // the camera is mid-rotation or restarting; the next frame will do
+  }
+}
+
+function onHands({ hands, time }) {
+  busy = false;
+  if (!live) return;
+  const now = performance.now();
+  delay += ((now - time) - delay) * 0.15;
+  results.push(now);
+  for (const e of tracker.update(hands, time)) log(e.type === 'new' ? 'new hand, 21 points' : 'hand left');
+  sendFrame();
+}
+
+function frame(now) {
+  if (!live) return;
+  sendFrame();
+  const { ctx, w, h } = fitCanvas(overlay);
+  ctx.clearRect(0, 0, w, h);
+  if (video.videoWidth) {
+    const project = makeProjector(video.videoWidth, video.videoHeight, w, h);
+    for (const hand of tracker.hands) drawHand(ctx, hand.points, project);
+  }
+  requestAnimationFrame(frame);
+}
+
+setInterval(() => {
+  if (!live) return;
+  const now = performance.now();
+  results = results.filter(t => now - t < 1000);
+  const n = tracker.hands.length;
+  $('stats').textContent = `${results.length} fps  ${Math.round(delay)} ms\nhands ${n}  points ${n * 21}`;
+  $('hint').textContent = innerHeight > innerWidth ? 'Turn your phone sideways for more room'
+    : n === 0 ? 'Hold up both hands' : n === 1 ? 'Now your other hand' : '';
+}, 250);
+
+$('panelBtn').addEventListener('click', () => {
+  const hide = !$('panel').hidden;
+  $('panel').hidden = hide;
+  $('panelBtn').textContent = hide ? 'Show panel' : 'Hide panel';
+  $('panelBtn').setAttribute('aria-expanded', String(!hide));
+});
+startBtn.addEventListener('click', start);
+</script>
+</body>
+</html>
