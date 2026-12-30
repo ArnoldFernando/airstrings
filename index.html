@@ -38,8 +38,10 @@ h1{font-size:clamp(44px,12vw,76px);line-height:1;letter-spacing:-.03em;margin-bo
 #stats{color:var(--green);white-space:pre}
 #log{list-style:none;padding:0;color:var(--soft)}
 #log li:last-child{color:var(--ink)}
-#panelBtn{position:absolute;right:max(12px,env(safe-area-inset-right));bottom:max(12px,env(safe-area-inset-bottom));
+#panelBtn,#clear{position:absolute;bottom:max(12px,env(safe-area-inset-bottom));
   padding:0 16px;border-radius:22px;background:rgb(18 8 25/.78);font-size:15px}
+#panelBtn{right:max(12px,env(safe-area-inset-right))}
+#clear{left:max(12px,env(safe-area-inset-left))}
 #hint{position:absolute;left:50%;top:max(16px,env(safe-area-inset-top));transform:translateX(-50%);width:max-content;max-width:calc(100% - 32px);
   padding:10px 18px;border-radius:22px;background:rgb(18 8 25/.82);text-align:center}
 #hint:empty{display:none}
@@ -59,6 +61,7 @@ h1{font-size:clamp(44px,12vw,76px);line-height:1;letter-spacing:-.03em;margin-bo
     <p id="stats"></p>
     <ol id="log"></ol>
   </section>
+  <button id="clear" type="button" hidden>Clear strings</button>
   <button id="panelBtn" type="button" aria-expanded="true" aria-controls="panel">Hide panel</button>
   <p id="hint" role="status"></p>
 </main>
@@ -196,6 +199,120 @@ class HandTracker {
   clear() { this.hands = []; this.#last = 0; }
 }
 
+// String length -> note. Shorter strings play higher, and only notes in the scale are used.
+const NAMES = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'G♭', 'G', 'A♭', 'A', 'B♭', 'B'];
+const SCALE = [0, 2, 3, 7, 8];      // C D E♭ G A♭
+const LOW = 55, HIGH = 91;          // G3 to G6
+const LONG = 0.88, SHORT = 0.155;   // lengths for the lowest and highest note, in picture heights
+
+const NOTES = [];
+for (let m = LOW; m <= HIGH; m++) if (SCALE.includes(m % 12)) NOTES.push(m);
+
+const noteName = midi => NAMES[midi % 12] + (Math.floor(midi / 12) - 1);
+const noteHue = midi => 285 - ((midi - LOW) / (HIGH - LOW)) * 235; // violet (low) to amber (high)
+
+/** Nearest scale note. Pass the current one so the label doesn't flicker between two. */
+function noteForLength(length, current) {
+  const pitch = Math.min(HIGH, Math.max(LOW, HIGH - ((length - SHORT) / (LONG - SHORT)) * (HIGH - LOW)));
+  const best = NOTES.reduce((a, b) => (Math.abs(b - pitch) < Math.abs(a - pitch) ? b : a));
+  if (current !== undefined && Math.abs(current - pitch) - Math.abs(best - pitch) < 0.5) return current;
+  return best;
+}
+
+// Pinch with both hands -> a string stretches between them. Open either hand -> it stays in the air.
+
+const PINCH_ON = 0.3, PINCH_OFF = 0.42; // thumb-to-index gap, relative to hand size
+const OPEN_FOR = 70;     // ms a pinch must stay open to count as letting go
+const LOST_WAIT = 450;   // ms to wait for a hand that vanished while pulling
+const MIN_LENGTH = 0.12; // shorter than this isn't a string
+const MAX_STRINGS = 8;
+
+class StringBoard {
+  strings = [];       // { id, a, b, note } with a and b in camera space, 0..1
+  pull = null;        // the string being stretched
+  pinches = new Map(); // hand id -> { on, point, openSince, used }
+  #nextId = 1;
+  #sx = 1; #sy = 1;
+
+  #dist(a, b) { return Math.hypot((a.x - b.x) * this.#sx, (a.y - b.y) * this.#sy); }
+
+  #readPinches(hands, time) {
+    for (const id of this.pinches.keys()) if (!hands.some(h => h.id === id)) this.pinches.delete(id);
+    for (const { id, points: p } of hands) {
+      let s = this.pinches.get(id);
+      if (!s) this.pinches.set(id, s = { on: false, point: null, openSince: 0, used: false });
+      const size = Math.max(this.#dist(p[0], p[9]), this.#dist(p[5], p[17]) * 1.2, 1e-6);
+      const gap = this.#dist(p[4], p[8]) / size;
+      const point = { x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2 };
+      if (!s.on) {
+        if (gap < PINCH_ON) Object.assign(s, { on: true, point, openSince: 0 });
+        else s.used = false; // opened fully, so it may start another string
+      } else if (gap < PINCH_OFF) {
+        s.point = point;
+        s.openSince = 0;
+      } else {
+        // Keep the last pinched spot: fingers drift while opening and would drag the string.
+        s.openSince ||= time;
+        if (time - s.openSince >= OPEN_FOR) { s.on = false; s.used = false; }
+      }
+    }
+  }
+
+  /** @returns {string[]} lines for the live log */
+  update(hands, time, videoWidth, videoHeight) {
+    const unit = Math.min(videoWidth, videoHeight);
+    this.#sx = videoWidth / unit;
+    this.#sy = videoHeight / unit;
+    this.#readPinches(hands, time);
+
+    if (!this.pull) {
+      const ready = [...this.pinches].filter(([, s]) => s.on && !s.used);
+      if (ready.length < 2) return [];
+      const [[idA, A], [idB, B]] = ready;
+      A.used = B.used = true;
+      this.pull = { ends: [{ hand: idA, at: A.point }, { hand: idB, at: B.point }], lostAt: 0, note: undefined };
+      this.#measure();
+      return ['both hands pinch'];
+    }
+
+    const { ends } = this.pull;
+    let released = false, lost = false;
+    for (const end of ends) {
+      let s = this.pinches.get(end.hand);
+      if (!s) {
+        // The tracker dropped this hand. If a pinching hand shows up nearby, it's the same one.
+        const back = [...this.pinches].find(([id, p]) => p.on && !ends.some(e => e.hand === id) && this.#dist(p.point, end.at) < 0.35);
+        if (!back) { lost = true; continue; }
+        [end.hand, s] = back;
+        s.used = true;
+      }
+      if (s.on) end.at = s.point; else released = true;
+    }
+    this.pull.lostAt = lost ? this.pull.lostAt || time : 0;
+    this.#measure();
+    if (released || (lost && time - this.pull.lostAt > LOST_WAIT)) return [this.#lock()];
+    return [];
+  }
+
+  #measure() {
+    const [a, b] = this.pull.ends;
+    this.pull.length = this.#dist(a.at, b.at);
+    this.pull.note = noteForLength(this.pull.length, this.pull.note);
+  }
+
+  #lock() {
+    const { ends: [a, b], length, note } = this.pull;
+    this.pull = null;
+    if (length < MIN_LENGTH) return 'too short, let go';
+    if (this.strings.length >= MAX_STRINGS) this.strings.shift();
+    const id = this.#nextId++;
+    this.strings.push({ id, a: { ...a.at }, b: { ...b.at }, note });
+    return `string ${id} is ${noteName(note)}`;
+  }
+
+  clear() { this.strings = []; this.pull = null; this.pinches.clear(); this.#nextId = 1; }
+}
+
 const BONES = [
   [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
   [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
@@ -231,6 +348,40 @@ function drawHand(ctx, points, project) {
   ctx.beginPath();
   for (const q of p) { ctx.moveTo(q.x + r, q.y); ctx.arc(q.x, q.y, r, 0, Math.PI * 2); }
   ctx.fill();
+}
+
+/** A glowing string between two screen points. `held` = still being stretched. */
+function drawString(ctx, a, b, hue, label, held) {
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  for (const [width, colour] of [[18, `hsl(${hue} 100% 70%/.14)`], [9, `hsl(${hue} 100% 72%/.35)`], [3, `hsl(${hue} 100% 95%)`]]) {
+    ctx.lineWidth = width; ctx.strokeStyle = colour; ctx.stroke();
+  }
+  // Short caps across each end.
+  const len = Math.hypot(b.x - a.x, b.y - a.y) || 1, nx = -(b.y - a.y) / len * 7, ny = (b.x - a.x) / len * 7;
+  ctx.beginPath();
+  for (const p of [a, b]) { ctx.moveTo(p.x - nx, p.y - ny); ctx.lineTo(p.x + nx, p.y + ny); }
+  ctx.lineWidth = 2.5; ctx.strokeStyle = '#fff'; ctx.stroke();
+
+  ctx.font = `700 ${held ? 22 : 15}px "Familjen Grotesk",system-ui,sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  // Sit above the string whichever way it leans.
+  const up = ny > 0 ? -1 : 1, off = held ? 3.2 : 2.6;
+  // Off-centre once placed, so labels on crossing strings don't collide.
+  const [l, r] = a.x < b.x ? [a, b] : [b, a], k = held ? 0.5 : 0.25;
+  const x = l.x + (r.x - l.x) * k + nx * up * off, y = l.y + (r.y - l.y) * k + ny * up * off;
+  ctx.lineWidth = 4; ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgb(18 8 25/.75)'; ctx.strokeText(label, x, y);
+  ctx.fillStyle = '#fff'; ctx.fillText(label, x, y);
+}
+
+function drawPinch(ctx, p) {
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 14, 0, Math.PI * 2);
+  ctx.lineWidth = 3; ctx.strokeStyle = '#fff'; ctx.stroke();
 }
 
 // The string on the start screen. Swipe across it and it wobbles.
@@ -283,6 +434,7 @@ const video = $('cam'), overlay = $('overlay'), startBtn = $('start'), status = 
 const DETECT_WIDTH = 640; // frames are shrunk to this before tracking
 
 const tracker = new HandTracker();
+const board = new StringBoard();
 let worker, stream, busy = false, live = false, lastVideoTime = -1, lastSent = 0, wakeLock;
 let results = [], delay = 0; // for the FPS and ms numbers
 let stopIntro = runIntro($('demo'));
@@ -366,6 +518,7 @@ function stop(message, bad) {
   stream?.getTracks().forEach(t => t.stop());
   stream = null;
   tracker.clear();
+  board.clear();
   results = [];
   wakeLock?.release().catch(() => {});
   $('stage').hidden = true;
@@ -413,6 +566,8 @@ function onHands({ hands, time }) {
   delay += ((now - time) - delay) * 0.15;
   results.push(now);
   for (const e of tracker.update(hands, time)) log(e.type === 'new' ? 'new hand, 21 points' : 'hand left');
+  for (const line of board.update(tracker.hands, time, video.videoWidth, video.videoHeight)) log(line);
+  $('clear').hidden = !board.strings.length;
   sendFrame();
 }
 
@@ -424,6 +579,12 @@ function frame(now) {
   if (video.videoWidth) {
     const project = makeProjector(video.videoWidth, video.videoHeight, w, h);
     for (const hand of tracker.hands) drawHand(ctx, hand.points, project);
+    for (const s of board.strings) drawString(ctx, project(s.a), project(s.b), noteHue(s.note), noteName(s.note), false);
+    if (board.pull) {
+      const { ends: [a, b], note } = board.pull;
+      drawString(ctx, project(a.at), project(b.at), noteHue(note), noteName(note), true);
+    }
+    for (const s of board.pinches.values()) if (s.on) drawPinch(ctx, project(s.point));
   }
   requestAnimationFrame(frame);
 }
@@ -433,9 +594,12 @@ setInterval(() => {
   const now = performance.now();
   results = results.filter(t => now - t < 1000);
   const n = tracker.hands.length;
-  $('stats').textContent = `${results.length} fps  ${Math.round(delay)} ms\nhands ${n}  points ${n * 21}`;
+  $('stats').textContent = `${results.length} fps  ${Math.round(delay)} ms\nhands ${n}  strings ${board.strings.length}`;
   $('hint').textContent = innerHeight > innerWidth ? 'Turn your phone sideways for more room'
-    : n === 0 ? 'Hold up both hands' : n === 1 ? 'Now your other hand' : '';
+    : board.pull ? (board.strings.length ? '' : 'Open one hand to leave the string there')
+    : board.strings.length ? ''
+    : n === 0 ? 'Hold up both hands' : n === 1 ? 'Now your other hand'
+    : 'Pinch thumb and finger on both hands';
 }, 250);
 
 $('panelBtn').addEventListener('click', () => {
@@ -444,6 +608,7 @@ $('panelBtn').addEventListener('click', () => {
   $('panelBtn').textContent = hide ? 'Show panel' : 'Hide panel';
   $('panelBtn').setAttribute('aria-expanded', String(!hide));
 });
+$('clear').addEventListener('click', () => { board.clear(); $('clear').hidden = true; log('strings cleared'); });
 startBtn.addEventListener('click', start);
 </script>
 </body>
