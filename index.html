@@ -124,6 +124,7 @@ onmessage = ({ data }) => {
 // Turns raw detections into steady hands that keep the same id from frame to frame.
 // Points are in camera space: 0..1, not mirrored.
 const LOST_AFTER = 180;  // ms a hand may vanish before it is dropped
+const MAX_JUMP = 0.5;    // how far a hand can move between results and still be the same one
 const MIN_CUTOFF = 1.6;  // lower = steadier when still
 const BETA = 14;         // higher = less lag when moving fast
 
@@ -170,10 +171,11 @@ class HandTracker {
     pairs.sort((a, b) => a.d - b.d);
     const usedHands = new Set(), usedFresh = new Set();
     for (const { hand, f, d } of pairs) {
-      if (d > 0.35 || usedHands.has(hand) || usedFresh.has(f)) continue;
+      if (d > MAX_JUMP || usedHands.has(hand) || usedFresh.has(f)) continue;
       usedHands.add(hand); usedFresh.add(f);
       const dt = Math.max((time - hand.seen) / 1000, 0.001);
       hand.points = f.pts.map((p, i) => ({ x: hand.fx[i].next(p.x, dt), y: hand.fy[i].next(p.y, dt) }));
+      hand.raw = f.pts; // unsmoothed, for judging quick flicks
       hand.c = f.c;
       hand.seen = time;
     }
@@ -181,7 +183,7 @@ class HandTracker {
     for (const f of fresh) {
       if (usedFresh.has(f)) continue;
       const hand = {
-        id: this.#nextId++, points: f.pts, c: f.c, seen: time,
+        id: this.#nextId++, points: f.pts, raw: f.pts, c: f.c, seen: time,
         fx: f.pts.map(p => new Filter(p.x)), fy: f.pts.map(p => new Filter(p.y)),
       };
       this.hands.push(hand);
@@ -222,13 +224,14 @@ function noteForLength(length, current) {
 // Pinch with both hands -> a string stretches between them. Open either hand -> it stays in the air.
 
 const PINCH_ON = 0.3, PINCH_OFF = 0.42; // thumb-to-index gap, relative to hand size
+const HOLD_FOR = 90;     // ms both pinches must last, so a flick doesn't start a string
 const OPEN_FOR = 70;     // ms a pinch must stay open to count as letting go
 const LOST_WAIT = 450;   // ms to wait for a hand that vanished while pulling
 const MIN_LENGTH = 0.12; // shorter than this isn't a string
 const MAX_STRINGS = 8;
 
 class StringBoard {
-  strings = [];       // { id, a, b, note } with a and b in camera space, 0..1
+  strings = [];       // { id, a, b, note, born, hit } with a and b in camera space, 0..1
   pull = null;        // the string being stretched
   pinches = new Map(); // hand id -> { on, point, openSince, used }
   #nextId = 1;
@@ -245,7 +248,7 @@ class StringBoard {
       const gap = this.#dist(p[4], p[8]) / size;
       const point = { x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2 };
       if (!s.on) {
-        if (gap < PINCH_ON) Object.assign(s, { on: true, point, openSince: 0 });
+        if (gap < PINCH_ON) Object.assign(s, { on: true, point, openSince: 0, since: time });
         else s.used = false; // opened fully, so it may start another string
       } else if (gap < PINCH_OFF) {
         s.point = point;
@@ -266,7 +269,7 @@ class StringBoard {
     this.#readPinches(hands, time);
 
     if (!this.pull) {
-      const ready = [...this.pinches].filter(([, s]) => s.on && !s.used);
+      const ready = [...this.pinches].filter(([, s]) => s.on && !s.used && !s.openSince && time - s.since >= HOLD_FOR);
       if (ready.length < 2) return [];
       const [[idA, A], [idB, B]] = ready;
       A.used = B.used = true;
@@ -290,7 +293,7 @@ class StringBoard {
     }
     this.pull.lostAt = lost ? this.pull.lostAt || time : 0;
     this.#measure();
-    if (released || (lost && time - this.pull.lostAt > LOST_WAIT)) return [this.#lock()];
+    if (released || (lost && time - this.pull.lostAt > LOST_WAIT)) return [this.#lock(time)];
     return [];
   }
 
@@ -300,17 +303,173 @@ class StringBoard {
     this.pull.note = noteForLength(this.pull.length, this.pull.note);
   }
 
-  #lock() {
+  #lock(time) {
     const { ends: [a, b], length, note } = this.pull;
     this.pull = null;
     if (length < MIN_LENGTH) return 'too short, let go';
     if (this.strings.length >= MAX_STRINGS) this.strings.shift();
     const id = this.#nextId++;
-    this.strings.push({ id, a: { ...a.at }, b: { ...b.at }, note });
+    this.strings.push({ id, a: { ...a.at }, b: { ...b.at }, note, born: time, hit: null });
     return `string ${id} is ${noteName(note)}`;
   }
 
   clear() { this.strings = []; this.pull = null; this.pinches.clear(); this.#nextId = 1; }
+}
+
+// A string plays when an index fingertip crosses it fast enough.
+// The whole path since the last camera frame is checked, so quick flicks can't jump over a string.
+const MIN_SPEED = 0.7;   // picture heights per second; slower than this is just hovering
+const FULL_SPEED = 5;    // this fast plays at full volume
+const RETRIGGER = 110;   // ms before the same string can play again
+const SETTLE = 350;      // ms a new string ignores the hand that is letting go of it
+const MAX_GAP = 300;     // ms; older positions say nothing about the path
+const END_SLACK = 0.03;  // reach a little past each end
+
+class PluckDetector {
+  #tips = new Map(); // hand id -> { p, time }
+
+  /** @returns {{string:object, power:number, at:number, side:number}[]} */
+  update(hands, board, time, videoWidth, videoHeight) {
+    const unit = Math.min(videoWidth, videoHeight);
+    const sx = videoWidth / unit, sy = videoHeight / unit;
+    const plucks = [];
+    for (const id of this.#tips.keys()) if (!hands.some(h => h.id === id)) this.#tips.delete(id);
+
+    for (const hand of hands) {
+      if (hand.seen !== time) continue; // not found this frame; keep the old position
+      const q = { x: hand.raw[8].x * sx, y: hand.raw[8].y * sy };
+      const last = this.#tips.get(hand.id);
+      this.#tips.set(hand.id, { p: q, time });
+      const pinch = board.pinches.get(hand.id);
+      const pinching = pinch?.on && !pinch.openSince; // a finger springing off the thumb does count
+      if (!last || pinching || time - last.time > MAX_GAP) continue;
+
+      const p = last.p, dt = (time - last.time) / 1000;
+      for (const s of board.strings) {
+        if (time - s.born < SETTLE || time - (s.hit?.time ?? -1e9) < RETRIGGER) continue;
+        const ax = s.a.x * sx, ay = s.a.y * sy, dx = s.b.x * sx - ax, dy = s.b.y * sy - ay;
+        const len = Math.hypot(dx, dy);
+        // Signed distance from the string, before and after.
+        const d0 = (dx * (p.y - ay) - dy * (p.x - ax)) / len, d1 = (dx * (q.y - ay) - dy * (q.x - ax)) / len;
+        if (d0 === d1 || d0 * d1 > 0 || d0 === 0) continue;
+        const k = d0 / (d0 - d1);
+        const at = ((p.x + (q.x - p.x) * k - ax) * dx + (p.y + (q.y - p.y) * k - ay) * dy) / (len * len);
+        if (at < -END_SLACK || at > 1 + END_SLACK) continue;
+        const speed = Math.abs(d1 - d0) / dt;
+        if (speed < MIN_SPEED) continue;
+        plucks.push({
+          string: s, at: Math.min(0.95, Math.max(0.05, at)), side: Math.sign(d1 - d0),
+          power: Math.min(1, 0.3 + 0.7 * (speed - MIN_SPEED) / (FULL_SPEED - MIN_SPEED)),
+        });
+      }
+    }
+    // Two hands on one string in the same frame is still one pluck.
+    return plucks.filter((a, i) => plucks.findIndex(b => b.string === a.string) === i);
+  }
+
+  clear() { this.#tips.clear(); }
+}
+
+// Plucked-string sound made from scratch (Karplus-Strong): a burst of noise circulates in a
+// short loop that loses its brightness on every pass, much like a real string.
+
+/** @returns {Float32Array} one plucked note */
+function pluckSamples(freq, rate) {
+  const seconds = Math.min(4, Math.max(1.6, 900 / freq));
+  const out = new Float32Array(Math.floor(seconds * rate));
+  const period = rate / freq;
+  const n = Math.floor(period - 0.5 - 0.1);   // the averaging below adds half a sample
+  const frac = period - 0.5 - n;              // the rest is made up by an all-pass filter
+  const c = (1 - frac) / (1 + frac);
+  const keep = Math.pow(0.001, 1 / (freq * seconds * 0.9)); // fades out by the end
+
+  let seed = 7;
+  const noise = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+  const loop = new Float32Array(n);
+  let soft = 0, mean = 0;
+  for (let i = 0; i < n; i++) { soft += 0.55 * (noise() - soft); loop[i] = soft; mean += soft / n; }
+  const pick = Math.max(1, Math.round(n * 0.18)); // plucked near one end: brighter, more harp-like
+  const src = loop.slice();
+  for (let i = 0; i < n; i++) loop[i] = (src[i] - mean) - 0.8 * (src[(i + n - pick) % n] - mean);
+
+  let prev = 0, apIn = 0, apOut = 0, peak = 0;
+  for (let i = 0, j = 0; i < out.length; i++) {
+    const x = loop[j];
+    const avg = keep * 0.5 * (x + prev);
+    prev = x;
+    apOut = c * avg + apIn - c * apOut;
+    apIn = avg;
+    loop[j] = apOut;
+    j = (j + 1) % n;
+    out[i] = x;
+    peak = Math.max(peak, Math.abs(x));
+  }
+  const fade = Math.floor(rate * 0.05), attack = Math.floor(rate * 0.001);
+  for (let i = 0; i < out.length; i++) {
+    out[i] *= 0.9 / peak * Math.min(1, i / attack, (out.length - i) / fade);
+  }
+  return out;
+}
+
+class Sound {
+  #ctx; #out; #buffers = new Map(); #voices = new Map();
+
+  /** Call this during a tap, or the browser keeps the sound off. */
+  unlock() {
+    this.#ctx ??= new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    this.#ctx.resume();
+  }
+
+  resume() { if (this.#ctx && this.#ctx.state !== 'running') this.#ctx.resume().catch(() => {}); }
+
+  prepare() {
+    if (this.#out) return;
+    const ctx = this.#ctx, rate = ctx.sampleRate;
+    for (const midi of NOTES) {
+      const data = pluckSamples(440 * 2 ** ((midi - 69) / 12), rate);
+      const buffer = ctx.createBuffer(1, data.length, rate);
+      buffer.copyToChannel(data, 0);
+      this.#buffers.set(midi, buffer);
+    }
+    // A little room echo so the notes don't sound dry.
+    const room = ctx.createBuffer(2, rate * 1.4, rate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = room.getChannelData(ch);
+      let soft = 0;
+      for (let i = 0; i < d.length; i++) { soft += 0.35 * ((Math.random() * 2 - 1) - soft); d[i] = soft * (1 - i / d.length) ** 3; }
+    }
+    const reverb = ctx.createConvolver(), wet = ctx.createGain(), limit = ctx.createDynamicsCompressor();
+    reverb.buffer = room;
+    wet.gain.value = 0.35;
+    limit.threshold.value = -10; limit.ratio.value = 8; limit.attack.value = 0.002; limit.release.value = 0.15;
+    this.#out = ctx.createGain();
+    this.#out.gain.value = 0.8;
+    this.#out.connect(limit);
+    this.#out.connect(reverb).connect(wet).connect(limit);
+    limit.connect(ctx.destination);
+  }
+
+  /** @param key which string; plucking it again damps its previous note */
+  play(key, midi, power, pan = 0) {
+    if (!this.#out) return;
+    this.resume();
+    const ctx = this.#ctx, now = ctx.currentTime;
+    const old = this.#voices.get(key);
+    if (old) { old.gain.gain.setTargetAtTime(0, now, 0.012); old.src.stop(now + 0.08); }
+
+    const src = ctx.createBufferSource(), tone = ctx.createBiquadFilter(), gain = ctx.createGain();
+    src.buffer = this.#buffers.get(midi);
+    tone.type = 'lowpass';
+    tone.frequency.value = 1200 + 9000 * power * power; // harder flicks are brighter
+    gain.gain.value = 0.25 + 0.6 * power;
+    let end = src.connect(tone).connect(gain);
+    if (ctx.createStereoPanner) { const p = ctx.createStereoPanner(); p.pan.value = pan; end = end.connect(p); }
+    end.connect(this.#out);
+    src.start(now);
+    const voice = { src, gain };
+    this.#voices.set(key, voice);
+    src.onended = () => { end.disconnect(); if (this.#voices.get(key) === voice) this.#voices.delete(key); };
+  }
 }
 
 const BONES = [
@@ -350,13 +509,31 @@ function drawHand(ctx, points, project) {
   ctx.fill();
 }
 
-/** A glowing string between two screen points. `held` = still being stretched. */
-function drawString(ctx, a, b, hue, label, held) {
-  ctx.lineCap = 'round';
+/**
+ * A glowing string between two screen points. `held` = still being stretched.
+ * `hit` = { time, power, at, side } of the last pluck, which makes it wobble.
+ */
+function drawString(ctx, a, b, hue, label, held, hit, now) {
+  const age = hit ? (now - hit.time) / 1000 : Infinity;
+  const energy = age < 2.5 ? hit.power * Math.exp(-age * 2.4) : 0;
+  ctx.lineCap = ctx.lineJoin = 'round';
   ctx.beginPath();
-  ctx.moveTo(a.x, a.y);
-  ctx.lineTo(b.x, b.y);
-  for (const [width, colour] of [[18, `hsl(${hue} 100% 70%/.14)`], [9, `hsl(${hue} 100% 72%/.35)`], [3, `hsl(${hue} 100% 95%)`]]) {
+  if (energy < 0.01) {
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+  } else {
+    const len = Math.hypot(b.x - a.x, b.y - a.y) || 1, ux = -(b.y - a.y) / len, uy = (b.x - a.x) / len;
+    // Starts as a bend where the finger hit, then settles into an even sway.
+    const sway = Math.min(26, len * 0.12) * energy * Math.cos(age * 62), bend = Math.exp(-age * 9);
+    for (let i = 0; i <= 28; i++) {
+      const k = i / 28;
+      const corner = k < hit.at ? k / hit.at : (1 - k) / (1 - hit.at);
+      const ripple = Math.sin(Math.PI * k) + 0.35 * Math.sin(3 * Math.PI * k) * Math.cos(age * 95);
+      const d = sway * (corner * bend + ripple * (1 - bend)) * hit.side;
+      ctx.lineTo(a.x + (b.x - a.x) * k + ux * d, a.y + (b.y - a.y) * k + uy * d);
+    }
+  }
+  for (const [width, colour] of [[18 + 16 * energy, `hsl(${hue} 100% 70%/${0.14 + 0.2 * energy})`], [9 + 5 * energy, `hsl(${hue} 100% 72%/${0.35 + 0.3 * energy})`], [3, `hsl(${hue} 100% 95%)`]]) {
     ctx.lineWidth = width; ctx.strokeStyle = colour; ctx.stroke();
   }
   // Short caps across each end.
@@ -435,6 +612,9 @@ const DETECT_WIDTH = 640; // frames are shrunk to this before tracking
 
 const tracker = new HandTracker();
 const board = new StringBoard();
+const plucker = new PluckDetector();
+const sound = new Sound();
+let played = false; // has anyone plucked a string yet?
 let worker, stream, busy = false, live = false, lastVideoTime = -1, lastSent = 0, wakeLock;
 let results = [], delay = 0; // for the FPS and ms numbers
 let stopIntro = runIntro($('demo'));
@@ -488,6 +668,7 @@ function explain(e) {
 
 async function start() {
   startBtn.disabled = true;
+  sound.unlock(); // must happen during the tap
   // Must be asked for during the tap. Both are optional.
   document.documentElement.requestFullscreen?.()
     .then(() => screen.orientation?.lock?.('landscape')).catch(() => {});
@@ -495,7 +676,9 @@ async function start() {
     say('Waiting for the camera…');
     await openCamera();
     say('Loading hand tracking. The first time takes a while…');
-    const delegate = await loadTracker();
+    const loading = loadTracker();
+    sound.prepare();
+    const delegate = await loading;
     log(`tracker ready (${delegate})`);
   } catch (e) {
     console.error(e);
@@ -519,6 +702,7 @@ function stop(message, bad) {
   stream = null;
   tracker.clear();
   board.clear();
+  plucker.clear();
   results = [];
   wakeLock?.release().catch(() => {});
   $('stage').hidden = true;
@@ -536,6 +720,7 @@ async function keepAwake() {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || !live) return;
   keepAwake();
+  sound.resume();
   video.play().catch(() => {});
 });
 
@@ -567,6 +752,14 @@ function onHands({ hands, time }) {
   results.push(now);
   for (const e of tracker.update(hands, time)) log(e.type === 'new' ? 'new hand, 21 points' : 'hand left');
   for (const line of board.update(tracker.hands, time, video.videoWidth, video.videoHeight)) log(line);
+  for (const p of plucker.update(tracker.hands, board, time, video.videoWidth, video.videoHeight)) {
+    const { string: s } = p;
+    s.hit = { time, shown: now, power: p.power, at: p.at, side: p.side };
+    // The picture is mirrored, so camera-left is the right speaker.
+    sound.play(s.id, s.note, p.power, (0.5 - (s.a.x + s.b.x) / 2) * 1.2);
+    log(`flick → play ${noteName(s.note)}`);
+    played = true;
+  }
   $('clear').hidden = !board.strings.length;
   sendFrame();
 }
@@ -579,7 +772,7 @@ function frame(now) {
   if (video.videoWidth) {
     const project = makeProjector(video.videoWidth, video.videoHeight, w, h);
     for (const hand of tracker.hands) drawHand(ctx, hand.points, project);
-    for (const s of board.strings) drawString(ctx, project(s.a), project(s.b), noteHue(s.note), noteName(s.note), false);
+    for (const s of board.strings) drawString(ctx, project(s.a), project(s.b), noteHue(s.note), noteName(s.note), false, s.hit && { ...s.hit, time: s.hit.shown }, performance.now());
     if (board.pull) {
       const { ends: [a, b], note } = board.pull;
       drawString(ctx, project(a.at), project(b.at), noteHue(note), noteName(note), true);
@@ -597,7 +790,7 @@ setInterval(() => {
   $('stats').textContent = `${results.length} fps  ${Math.round(delay)} ms\nhands ${n}  strings ${board.strings.length}`;
   $('hint').textContent = innerHeight > innerWidth ? 'Turn your phone sideways for more room'
     : board.pull ? (board.strings.length ? '' : 'Open one hand to leave the string there')
-    : board.strings.length ? ''
+    : board.strings.length ? (played ? '' : 'Flick your index finger through the string')
     : n === 0 ? 'Hold up both hands' : n === 1 ? 'Now your other hand'
     : 'Pinch thumb and finger on both hands';
 }, 250);
